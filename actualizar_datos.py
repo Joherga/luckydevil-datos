@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
-"""LuckyDevil · actualiza datos.json (versión 3: cuatro juegos, CSV subidos al repositorio y diagnóstico de la API).
+"""LuckyDevil · actualiza datos.json (versión 4: sin API de pago).
 
   python actualizar_datos.py --auto     # lo que ejecuta GitHub Actions
-Importa también los CSV que subas a la raíz del repositorio con el nombre del juego al principio (por ejemplo «Primitiva - 2013 a 202X.csv»).
-Solo consulta un juego si ya debería haber un sorteo nuevo, para gastar pocas peticiones de la API (LOTERIAS_API_KEY).
+
+Fuentes, en orden, todas gratuitas:
+  1. SELAE oficial: servicio JSON de loteriasyapuestas.es (buscadorSorteos).
+     Ojo: SELAE bloquea algunas IP de centros de datos con 403; si pasa,
+     se cae automáticamente a la fuente siguiente.
+  2. Conjuntos de datos públicos actualizados a diario:
+       primitiva    -> github.com/lottopredictions/lottery-results (CSV, CC BY 4.0)
+       bonoloto     -> github.com/danielMigales/BonolotoGPT (draws.json, año en curso)
+       euromillones -> github.com/daowa89/lottery-archive (CSV)
+       eurodreams   -> juhuj.com (JSON, último sorteo)
+  3. loteriasapi.com solo si existe LOTERIAS_API_KEY y aún falta el sorteo.
+
+Importa también los CSV que subas a la raíz del repositorio con el nombre
+del juego al principio (por ejemplo «Primitiva - 2013 a 202X.csv»).
 """
 import argparse, datetime as dt, json, os, re, urllib.request
 from zoneinfo import ZoneInfo
@@ -11,6 +23,7 @@ CFG = {'primitiva': (6, 49), 'bonoloto': (6, 49), 'euromillones': (5, 50), 'euro
 PRIM = ('primitiva', 'bonoloto')  # mismo formato: [fecha, números, complementario, reintegro]
 DRAW = {'primitiva': ([0, 3, 5], 22 * 60 + 15), 'bonoloto': ([0, 1, 2, 3, 4, 5, 6], 22 * 60 + 15),  # lunes=0 ... domingo=6
         'euromillones': ([1, 4], 22 * 60 + 30), 'eurodreams': ([0, 3], 21 * 60 + 15)}
+SELAE_ID = {'primitiva': 'LAPR', 'bonoloto': 'BONO', 'euromillones': 'EMIL', 'eurodreams': 'EDMS'}
 DATE = re.compile(r'(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{4})')
 
 def http(url, headers=None, timeout=25):
@@ -41,15 +54,61 @@ def parse_csv(g, text):
         if valid(g, ent): out[d] = ent
     return list(out.values())
 
-# ---------- fuentes gratuitas (solo donde funcionan) ----------
+# ---------- 1. SELAE oficial ----------
+def src_selae(g, desde):
+    """Sorteos celebrados desde el día siguiente al último guardado hasta hoy.
+    Formatos de 'combinacion': primitiva/bonoloto '03 - 23 - ... C(25) R(6)',
+    euromillones '11 - 19 - 25 - 43 - 50 - 02 - 06' (5 + 2 estrellas),
+    eurodreams '06 - 12 - ... C(1)'."""
+    ini = (dt.date.fromisoformat(desde) + dt.timedelta(days=1)).strftime('%Y%m%d') if desde else '20200101'
+    fin = dt.date.today().strftime('%Y%m%d')
+    url = (f'https://www.loteriasyapuestas.es/servicios/buscadorSorteos?game_id={SELAE_ID[g]}'
+           f'&celebrados=true&fechaInicioInclusiva={ini}&fechaFinInclusiva={fin}')
+    out = []
+    for s in json.loads(http(url)):
+        fecha, comb = str(s.get('fecha_sorteo', ''))[:10], str(s.get('combinacion', ''))
+        if g in PRIM:
+            mt = re.match(r'([\d\s-]+)C\((\d+)\)\s*R\((\d+)\)', comb)
+            if not mt: continue
+            ent = [fecha, sorted(int(x) for x in mt.group(1).split('-')), int(mt.group(2)), int(mt.group(3))]
+        elif g == 'euromillones':
+            v = [int(x) for x in comb.split('-')]
+            if len(v) != 7: continue
+            ent = [fecha, sorted(v[:5]), sorted(v[5:])]
+        else:
+            mt = re.match(r'([\d\s-]+)C\((\d+)\)', comb)
+            if not mt: continue
+            ent = [fecha, sorted(int(x) for x in mt.group(1).split('-')), int(mt.group(2))]
+        if valid(g, ent): out.append(ent)
+    return out
+
+# ---------- 2. conjuntos de datos públicos ----------
+def src_primitiva():
+    # CSV diario de lotto-predictions.com (CC BY 4.0): draw_number,draw_date,n1..n6,complementario,reintegro,...
+    # parse_csv no sirve aquí porque el primer número de la línea es draw_number; se parsea por columnas.
+    out = []
+    for line in http('https://raw.githubusercontent.com/lottopredictions/lottery-results/main/data/la-primitiva-results.csv').splitlines()[1:]:
+        c = line.split(',')
+        if len(c) < 10: continue
+        ent = [c[1], sorted(int(x) for x in c[2:8]), int(c[8]), int(float(c[9])) if c[9] else None]
+        if valid('primitiva', ent): out.append(ent)
+    return out
+
+def src_bonoloto():
+    d = json.loads(http('https://raw.githubusercontent.com/danielMigales/BonolotoGPT/main/data/draws.json'))
+    return [[x['date'], sorted(x['numbers']), x.get('complementario'), x.get('reintegro')] for x in d.get('draws', [])]
+
 def src_eurodreams():
     d = json.loads(http('https://juhuj.com/api/derniers-tirages.json'))['games']['eurodreams']
     return [[d['date'], sorted(int(x) for x in d['balls']), int(d['extras'][0])]]
+
 def src_euromillones():
     return parse_csv('euromillones', http('https://raw.githubusercontent.com/daowa89/lottery-archive/main/eu/euromillions/results.csv'))
-SRC = {'euromillones': src_euromillones, 'eurodreams': src_eurodreams}
 
-# ---------- API (respaldo) con búsqueda flexible de campos ----------
+SRC = {'primitiva': src_primitiva, 'bonoloto': src_bonoloto,
+       'euromillones': src_euromillones, 'eurodreams': src_eurodreams}
+
+# ---------- 3. API de pago (solo último recurso, si hay clave) ----------
 def find(obj, rx, kind):
     """Busca en cualquier nivel una clave que case con rx. kind='num' devuelve un entero; kind='list' una lista de enteros."""
     if isinstance(obj, dict):
@@ -102,14 +161,17 @@ def auto(feed, key, now=None):
         exp = expected(g, now); last = max(cur) if cur else ''
         if last >= exp: print(f'{g}: al día ({last}, {len(cur)} sorteos)'); continue
         print(f'{g}: falta el sorteo del {exp} (último guardado: {last or "ninguno"})')
-        fuentes = ([('fuente gratuita', SRC[g])] if g in SRC else []) + ([('API', lambda g=g: api_latest(g, key))] if key else [])
-        if not fuentes: print('  sin fuente disponible (falta la clave LOTERIAS_API_KEY)')
+        fuentes = [('SELAE oficial', lambda g=g, last=last: src_selae(g, last)),
+                   ('datos públicos', SRC[g])]
+        if key: fuentes.append(('API', lambda g=g: api_latest(g, key)))
         for nombre, fn in fuentes:
             try:
                 n = add(cur, fn(), g); print(f'  {nombre}: {n} nuevos')
                 if cur and max(cur) >= exp: break
             except Exception as ex: print(f'  {nombre}: falló ({type(ex).__name__}: {ex})')
         feed[g] = sorted(cur.values(), key=lambda e: e[0])
+        if not cur or max(cur) < exp:
+            print(f'  AVISO: {g} sigue sin el sorteo del {exp}; se reintentará en la próxima ejecución')
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--auto', action='store_true'); ap.add_argument('--salida', default='datos.json'); a = ap.parse_args()
