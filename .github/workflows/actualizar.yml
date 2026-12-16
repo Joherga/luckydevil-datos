@@ -15,8 +15,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Buscar sorteos nuevos
-        env:
-          LOTERIAS_API_KEY: ${{ secrets.LOTERIAS_API_KEY }}
         run: python actualizar_datos.py --auto
       - name: Guardar cambios
         run: |
