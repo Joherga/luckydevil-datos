@@ -9,7 +9,8 @@ Fuentes, en orden, todas gratuitas:
      se cae automáticamente a la fuente siguiente.
   2. Conjuntos de datos públicos actualizados a diario:
        primitiva    -> github.com/lottopredictions/lottery-results (CSV, CC BY 4.0)
-       bonoloto     -> github.com/danielMigales/BonolotoGPT (draws.json, año en curso)
+       bonoloto     -> página pública de loteriasapi.com (últimos sorteos) y
+                  github.com/danielMigales/BonolotoGPT (draws.json, año en curso)
        euromillones -> github.com/daowa89/lottery-archive (CSV)
        eurodreams   -> juhuj.com (JSON, último sorteo)
   3. loteriasapi.com solo si existe LOTERIAS_API_KEY y aún falta el sorteo.
@@ -98,6 +99,18 @@ def src_bonoloto():
     d = json.loads(http('https://raw.githubusercontent.com/danielMigales/BonolotoGPT/main/data/draws.json'))
     return [[x['date'], sorted(x['numbers']), x.get('complementario'), x.get('reintegro')] for x in d.get('draws', [])]
 
+def src_bonoloto_web():
+    # Página pública gratuita de loteriasapi.com: lleva incrustados en JSON los
+    # últimos sorteos (fecha, combinación, complementario y reintegro) y se
+    # actualiza minutos después del sorteo, antes que el dataset de GitHub.
+    html = http('https://loteriasapi.com/resultados/bonoloto')
+    out = []
+    for fecha, nums, comp, reint in re.findall(
+            r'"drawDate":"(\d{4}-\d{2}-\d{2})"[^}]*?"combination":\[([\d,]+)\],"complementario":(\d+),"reintegro":(\d+)', html):
+        ent = [fecha, sorted(int(x) for x in nums.split(',')), int(comp), int(reint)]
+        if valid('bonoloto', ent) and ent not in out: out.append(ent)
+    return out
+
 def src_eurodreams():
     d = json.loads(http('https://juhuj.com/api/derniers-tirages.json'))['games']['eurodreams']
     return [[d['date'], sorted(int(x) for x in d['balls']), int(d['extras'][0])]]
@@ -105,8 +118,8 @@ def src_eurodreams():
 def src_euromillones():
     return parse_csv('euromillones', http('https://raw.githubusercontent.com/daowa89/lottery-archive/main/eu/euromillions/results.csv'))
 
-SRC = {'primitiva': src_primitiva, 'bonoloto': src_bonoloto,
-       'euromillones': src_euromillones, 'eurodreams': src_eurodreams}
+SRC = {'primitiva': [src_primitiva], 'bonoloto': [src_bonoloto_web, src_bonoloto],
+       'euromillones': [src_euromillones], 'eurodreams': [src_eurodreams]}
 
 # ---------- 3. API de pago (solo último recurso, si hay clave) ----------
 def find(obj, rx, kind):
@@ -161,8 +174,8 @@ def auto(feed, key, now=None):
         exp = expected(g, now); last = max(cur) if cur else ''
         if last >= exp: print(f'{g}: al día ({last}, {len(cur)} sorteos)'); continue
         print(f'{g}: falta el sorteo del {exp} (último guardado: {last or "ninguno"})')
-        fuentes = [('SELAE oficial', lambda g=g, last=last: src_selae(g, last)),
-                   ('datos públicos', SRC[g])]
+        fuentes = [('SELAE oficial', lambda g=g, last=last: src_selae(g, last))]
+        fuentes += [(f'datos públicos {i + 1}', fn) for i, fn in enumerate(SRC[g])]
         if key: fuentes.append(('API', lambda g=g: api_latest(g, key)))
         for nombre, fn in fuentes:
             try:
